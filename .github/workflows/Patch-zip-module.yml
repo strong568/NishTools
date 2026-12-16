@@ -1,0 +1,237 @@
+name: Patch ROM Jars & Release ZIP Module
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload_release_tag:
+        description: "Tag of a Release in this repo where you uploaded framework.jar & services.jar (e.g. inputs-v1)"
+        required: false
+        default: ""
+      framework_url:
+        description: "Direct URL to framework.jar (if not using release tag or upload/ folder)"
+        required: false
+        default: ""
+      services_url:
+        description: "Direct URL to services.jar (if not using release tag or upload/ folder)"
+        required: false
+        default: ""
+      cil_url:
+        description: "Optional URL to plat_sepolicy.cil (skips binary CIL patch if omitted)"
+        required: false
+        default: ""
+      fc_url:
+        description: "Optional URL to plat_file_contexts"
+        required: false
+        default: ""
+      device_name:
+        description: "Device / ROM identifier for output ZIP filename"
+        required: false
+        default: "ROM"
+      module_device:
+        description: "Value for --device in KSU module (module.prop & filename; defaults to device_name if blank)"
+        required: false
+        default: ""
+      api_level:
+        description: "Target Android API level for baksmali/smali (e.g. 33, 34, 35, 36, 37)"
+        required: false
+        default: "36"
+      build_ksu_module:
+        description: "Build & publish flashable KSU / Magisk / APatch / FolkPatch module ZIP"
+        type: boolean
+        required: false
+        default: true
+      publish_release:
+        description: "Publish patched ZIP & compiled prebuilts to a GitHub Release"
+        type: boolean
+        required: false
+        default: true
+  push:
+    paths:
+      - "upload/framework.jar"
+      - "upload/services.jar"
+      - "upload/plat_sepolicy.cil"
+      - "upload/plat_file_contexts"
+
+permissions:
+  contents: write
+
+jobs:
+  patch-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout NishTools
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache smali/baksmali tools
+        uses: actions/cache@v4
+        with:
+          path: .tools_cache
+          key: smali-3.0.3-${{ hashFiles('scripts/smali_deps.json') }}
+
+      - name: Resolve uploaded framework.jar & services.jar from storage input
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.upload_release_tag }}
+          FW_URL: ${{ inputs.framework_url }}
+          SRV_URL: ${{ inputs.services_url }}
+          CIL_URL: ${{ inputs.cil_url }}
+          FC_URL: ${{ inputs.fc_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p work_in work_out
+
+          download_file() {
+            local url="$1"
+            local out="$2"
+            if [[ "$url" =~ drive\.google\.com/file/d/([^/]+) ]]; then
+              local fid="${BASH_REMATCH[1]}"
+              url="https://drive.usercontent.google.com/download?id=${fid}&export=download&confirm=t"
+            fi
+            curl -fsSL -A "Mozilla/5.0" -L "$url" -o "$out"
+          }
+
+          if [[ -n "$INPUT_TAG" ]]; then
+            echo "Downloading uploaded JAR assets from release tag: $INPUT_TAG"
+            gh release download "$INPUT_TAG" --repo "${{ github.repository }}" --dir work_in
+            [[ ! -f work_in/framework.jar ]] && find work_in -maxdepth 1 -iname '*framework*.jar' -exec mv -v {} work_in/framework.jar \; -quit || true
+            [[ ! -f work_in/services.jar ]] && find work_in -maxdepth 1 -iname '*services*.jar' -exec mv -v {} work_in/services.jar \; -quit || true
+            [[ ! -f work_in/plat_sepolicy.cil ]] && find work_in -maxdepth 1 -iname '*.cil' -exec mv -v {} work_in/plat_sepolicy.cil \; -quit || true
+            [[ ! -f work_in/plat_file_contexts ]] && find work_in -maxdepth 1 -iname '*file_contexts*' -exec mv -v {} work_in/plat_file_contexts \; -quit || true
+          elif [[ -n "$FW_URL" && -n "$SRV_URL" ]]; then
+            echo "Downloading framework.jar & services.jar from URLs..."
+            download_file "$FW_URL" work_in/framework.jar
+            download_file "$SRV_URL" work_in/services.jar
+            if [[ -n "$CIL_URL" && -n "$FC_URL" ]]; then
+              download_file "$CIL_URL" work_in/plat_sepolicy.cil
+              download_file "$FC_URL" work_in/plat_file_contexts
+            fi
+          elif [[ -f upload/framework.jar && -f upload/services.jar ]]; then
+            echo "Using framework.jar & services.jar from upload/ directory..."
+            cp upload/framework.jar work_in/framework.jar
+            cp upload/services.jar work_in/services.jar
+            if [[ -f upload/plat_sepolicy.cil && -f upload/plat_file_contexts ]]; then
+              cp upload/plat_sepolicy.cil work_in/plat_sepolicy.cil
+              cp upload/plat_file_contexts work_in/plat_file_contexts
+            fi
+          else
+            echo "::error::No input JARs supplied. Either set upload_release_tag, framework_url+services_url, or commit upload/framework.jar & upload/services.jar."
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import zipfile, pathlib, sys
+          for name in ("framework.jar", "services.jar"):
+              p = pathlib.Path("work_in") / name
+              if not p.is_file() or not zipfile.is_zipfile(p):
+                  sys.exit(f"::error::{name} is missing or not a valid JAR/ZIP file (check upload/URL).")
+              with zipfile.ZipFile(p, "r") as z:
+                  if "classes.dex" not in z.namelist():
+                      sys.exit(f"::error::{name} has no classes.dex (dex-stripped/odexed ROM JARs cannot be patched without embedded classes*.dex).")
+              print(f"[ok] verified input {name}: {p.stat().st_size} bytes")
+          PY
+
+      - name: Patch JARs and package release ZIP with compiled binaries
+        id: build
+        env:
+          INPUT_DEV: ${{ inputs.device_name }}
+          INPUT_API: ${{ inputs.api_level }}
+        run: |
+          set -euo pipefail
+          SAFE_DEV="$(printf '%s' "${INPUT_DEV:-ROM}" | tr -cd 'A-Za-z0-9._-')"
+          [[ -z "$SAFE_DEV" ]] && SAFE_DEV="ROM"
+          API_LVL="${INPUT_API:-36}"
+          OUT_ZIP="work_out/NishTools-${SAFE_DEV}.zip"
+
+          EXTRA_SE_ARGS=()
+          if [[ -f work_in/plat_sepolicy.cil && -f work_in/plat_file_contexts ]]; then
+            EXTRA_SE_ARGS=(--cil-in work_in/plat_sepolicy.cil --fc-in work_in/plat_file_contexts)
+          fi
+
+          python3 scripts/package_release.py \
+            --framework-in work_in/framework.jar \
+            --services-in work_in/services.jar \
+            "${EXTRA_SE_ARGS[@]}" \
+            --api "$API_LVL" \
+            --zip-out "$OUT_ZIP"
+
+          echo "zip_path=$OUT_ZIP" >> "$GITHUB_OUTPUT"
+          echo "zip_name=NishTools-${SAFE_DEV}.zip" >> "$GITHUB_OUTPUT"
+          echo "device=$SAFE_DEV" >> "$GITHUB_OUTPUT"
+          echo "api=$API_LVL" >> "$GITHUB_OUTPUT"
+
+      - name: Build KSU / Magisk / APatch / FolkPatch module ZIP
+        id: module
+        if: ${{ inputs.build_ksu_module != false }}
+        env:
+          INPUT_MOD_DEV: ${{ inputs.module_device }}
+          FALLBACK_DEV: ${{ steps.build.outputs.device }}
+          API_LVL: ${{ steps.build.outputs.api }}
+        run: |
+          set -euo pipefail
+          MOD_DEV="$(printf '%s' "${INPUT_MOD_DEV:-$FALLBACK_DEV}" | tr -cd 'A-Za-z0-9._-')"
+          [[ -z "$MOD_DEV" ]] && MOD_DEV="ROM"
+          MOD_NAME="NishTools-Module-${MOD_DEV}-API${API_LVL}.zip"
+          MOD_ZIP="work_out/${MOD_NAME}"
+
+          python3 scripts/package_module.py \
+            --from-zip "${{ steps.build.outputs.zip_path }}" \
+            --api "$API_LVL" \
+            --device "$MOD_DEV" \
+            --module-out "$MOD_ZIP"
+
+          echo "mod_path=$MOD_ZIP" >> "$GITHUB_OUTPUT"
+          echo "mod_name=$MOD_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Upload patched ZIP as Workflow Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.build.outputs.zip_name }}
+          path: ${{ steps.build.outputs.zip_path }}
+          retention-days: 30
+
+      - name: Upload KSU module ZIP as Workflow Artifact
+        if: ${{ inputs.build_ksu_module != false }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.module.outputs.mod_name }}
+          path: ${{ steps.module.outputs.mod_path }}
+          retention-days: 30
+
+      - name: Publish GitHub Release with patched ZIP & compiled binaries
+        if: ${{ inputs.publish_release != false }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MOD_ZIP: ${{ steps.module.outputs.mod_path }}
+          MOD_NAME: ${{ steps.module.outputs.mod_name }}
+        run: |
+          set -euo pipefail
+          TAG="build-${{ steps.build.outputs.device }}-${{ github.run_number }}"
+          ASSETS=(
+            "${{ steps.build.outputs.zip_path }}"
+            "prebuilt/system/priv-app/PifManager/PifManager.apk"
+            "prebuilt/system/lib64/libpif_propvirt.so"
+            "prebuilt/system/bin/resetprop"
+          )
+          NOTES="Automated NishTools build for **${{ steps.build.outputs.device }}** (API ${{ steps.build.outputs.api }}, run #${{ github.run_number }}). Includes patched \`framework.jar\`, \`services.jar\`, and precompiled binaries (\`PifManager.apk\`, \`libpif_propvirt.so\`, \`resetprop\`, init/SELinux configs)."
+
+          if [[ -n "$MOD_ZIP" && -f "$MOD_ZIP" ]]; then
+            ASSETS+=("$MOD_ZIP")
+            NOTES+=$'\n\n'"- **Flashable Module (KSU / Magisk / APatch / FolkPatch):** \`${MOD_NAME}\`"
+          fi
+
+          gh release create "$TAG" \
+            "${ASSETS[@]}" \
+            --repo "${{ github.repository }}" \
+            --title "NishTools (${{ steps.build.outputs.device }} #${{ github.run_number }})" \
+            --notes "$NOTES"
