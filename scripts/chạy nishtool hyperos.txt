@@ -1,0 +1,113 @@
+33-37
+a13-a17
+
+copy framework.jar \services.jar vào upload
+
+pkg update -y && pkg install -y python openjdk-17 zipalign
+
+munch_ht_OS2.0.211.0VLFCNXM no KaoriosToolbox 
+
+cd /storage/emulated/0/Download/NishTools-hyperos && \
+python scripts/package_release.py \
+  --framework-in upload/framework.jar \
+  --services-in upload/services.jar \
+  --api 35 \
+  --zip-out /storage/emulated/0/Download/NishTools-munch_ht_OS2.0.211.0.VLFCNXM_a15_release.zip
+  
+cd /storage/emulated/0/Download/NishTools-hyperos && \
+python scripts/package_release.py \
+  --framework-in upload/framework.jar \
+  --services-in upload/services.jar \
+  --cil-in upload/plat_sepolicy.cil \
+  --fc-in upload/plat_file_contexts \
+  --api 35 \
+  --zip-out /storage/emulated/0/Download/NishTools-munch_ht_OS2.0.211.0.VLFCNXM_a15_release.zip
+  
+  
+4 thông số đầu vào + module
+cd /storage/emulated/0/Download/NishTools-hyperos && \
+REL_ZIP="/storage/emulated/0/Download/NishTools-munch_ht_OS2.0.211.0.VLFCNXM_a15_release.zip" && \
+MOD_ZIP="/storage/emulated/0/Download/NishTools-Module-munch_ht_OS2.0.211.0.VLFCNXM_a15-API35.zip" && \
+python scripts/package_release.py \
+  --framework-in upload/framework.jar \
+  --services-in upload/services.jar \
+  --cil-in upload/plat_sepolicy.cil \
+  --fc-in upload/plat_file_contexts \
+  --api 35 \
+  --zip-out "$REL_ZIP" && \
+python scripts/package_module.py \
+  --from-zip "$REL_ZIP" \
+  --api 35 \
+  --device "munch" \
+  --module-out "$MOD_ZIP"
+  
+package_release.py đã tự động thực thi zipalign -f -p 4 (căn chỉnh 4-byte) cho cả framework.jar và services.jar, sau đó kiểm tra lại bằng zipalign -c -v 4
+
+# Căn chỉnh 4-byte
+zipalign -f -p 4 input.jar output.jar
+
+# Kiểm tra lại (ra "Verification successful" là đạt)
+zipalign -c -v 4 output.jar
+
+#*#*#
+peridot_OS4.0.3.0XNXCNXM stock
+
+cd /storage/emulated/0/Download/NishTools-hyperos && \
+python scripts/package_release.py \
+  --framework-in upload/framework.jar \
+  --services-in upload/services.jar \
+  --api 37 \
+  --zip-out /storage/emulated/0/Download/NishTools-peridot_OS4.0.3.0XNXCNXM_release.zip
+  
+  
+# Cho HyperOS A14 (--api 34) — đổi thành 33 nếu là A13
+cd /storage/emulated/0/Download/NishTools-hyperos && \
+python scripts/package_release.py \
+  --framework-in upload/framework.jar \
+  --services-in upload/services.jar \
+  --api 34 \
+  --zip-out /storage/emulated/0/Download/NishTools-lisa_global-OS2.0.8.0.UKOMIXM-a14.0_release.zip
+  
+miui_LISAGlobal_V14.0.7.0.TKOMIXM_6775e21ee0_13.0
+cd /storage/emulated/0/Download/NishTools-hyperos && \
+python scripts/package_release.py \
+  --framework-in upload/framework.jar \
+  --services-in upload/services.jar \
+  --api 33 \
+  --zip-out /storage/emulated/0/Download/NishTools-miui_LISAGlobal_V14.0.7.0.TKOMIXM_a13.0_release.zip
+  
+Framework_STOCK_fuxi_global-ota_full-OS3.0.307.0.WMCMIXM-user-16.0-9fc6b1672f
+
+cd /storage/emulated/0/Download/NishTools-hyperos && \
+python scripts/package_release.py \
+  --framework-in upload/framework.jar \
+  --services-in upload/services.jar \
+  --api 36 \
+  --zip-out /storage/emulated/0/Download/NishTools-fuxi_global-OS3.0.307.0.WMCMIXM-a16.0_release.zip
+
+Đóng gói module ngay từ file *_release.zip đã build trước đó (mất ~2 giây):
+cd /storage/emulated/0/Download/NishTools-hyperos && \
+python scripts/package_module.py \
+  --from-zip /storage/emulated/0/Download/NishTools-munch_ht_OS2.0.211.0VLFCNXM_release.zip \
+  --api 35 \
+  --device munch_OS2.0.211 \
+  --module-out /storage/emulated/0/Download/NishTools-Module-munch_OS2.0.211_A15.zip
+
+
+Patch thẳng từ upload/framework.jar & upload/services.jar ra luôn module flash:
+cd /storage/emulated/0/Download/NishTools-hyperos && \
+python scripts/package_module.py \
+  --framework-in upload/framework.jar \
+  --services-in upload/services.jar \
+  --api 35 \
+  --device munch_OS2.0.211 \
+  --module-out /storage/emulated/0/Download/NishTools-Module-munch_OS2.0.211_A15.zip
+  
+(Đổi --api tương ứng: 33, 34, 35, 36, 37 và --device theo ROM đang build).
+
+Lưu ý khi flash trên KSU / Magisk / APatch / FolkPatch
+ ° KernelSU (bản mới / fork không tích hợp sẵn mount): Đảm bảo đã cài sẵn metamodule (ví dụ meta-overlayfs hoặc meta-magic-mount) để mount thư mục system/ của module.
+ ° Lần khởi động đầu tiên sau khi flash: Sẽ boot lâu hơn bình thường (khoảng 1–3 phút) vì ART phải biên dịch lại cache sau khi ẩn các file boot-framework.* và services.odex gốc.
+ ° Xung đột module: Không bật đồng thời các module khác cũng ghi đè framework.jar hoặc services.jar (chẳng hạn module FrameworkPatcher/HyperOS FCM patch riêng) trừ khi đã gộp patch vào cùng một bộ JAR trước khi chạy script này.
+  
+  
