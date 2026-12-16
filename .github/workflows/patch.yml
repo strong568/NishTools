@@ -27,10 +27,19 @@ on:
         description: "Device / ROM identifier for output ZIP filename"
         required: false
         default: "ROM"
+      module_device:
+        description: "Value for --device in KSU module (module.prop & filename; defaults to device_name if blank)"
+        required: false
+        default: ""
       api_level:
-        description: "Target Android API level for baksmali/smali (e.g. 34, 35, 36)"
+        description: "Target Android API level for baksmali/smali (e.g. 33, 34, 35, 36, 37)"
         required: false
         default: "36"
+      build_ksu_module:
+        description: "Build & publish flashable KSU / Magisk / APatch / FolkPatch module ZIP"
+        type: boolean
+        required: false
+        default: true
       publish_release:
         description: "Publish patched ZIP & compiled prebuilts to a GitHub Release"
         type: boolean
@@ -134,10 +143,14 @@ jobs:
 
       - name: Patch JARs and package release ZIP with compiled binaries
         id: build
+        env:
+          INPUT_DEV: ${{ inputs.device_name }}
+          INPUT_API: ${{ inputs.api_level }}
         run: |
           set -euo pipefail
-          SAFE_DEV="$(echo '${{ inputs.device_name || 'ROM' }}' | tr -cd 'A-Za-z0-9._-')"
+          SAFE_DEV="$(printf '%s' "${INPUT_DEV:-ROM}" | tr -cd 'A-Za-z0-9._-')"
           [[ -z "$SAFE_DEV" ]] && SAFE_DEV="ROM"
+          API_LVL="${INPUT_API:-36}"
           OUT_ZIP="work_out/NishTools-${SAFE_DEV}.zip"
 
           EXTRA_SE_ARGS=()
@@ -149,12 +162,36 @@ jobs:
             --framework-in work_in/framework.jar \
             --services-in work_in/services.jar \
             "${EXTRA_SE_ARGS[@]}" \
-            --api "${{ inputs.api_level || '36' }}" \
+            --api "$API_LVL" \
             --zip-out "$OUT_ZIP"
 
           echo "zip_path=$OUT_ZIP" >> "$GITHUB_OUTPUT"
           echo "zip_name=NishTools-${SAFE_DEV}.zip" >> "$GITHUB_OUTPUT"
           echo "device=$SAFE_DEV" >> "$GITHUB_OUTPUT"
+          echo "api=$API_LVL" >> "$GITHUB_OUTPUT"
+
+      - name: Build KSU / Magisk / APatch / FolkPatch module ZIP
+        id: module
+        if: ${{ inputs.build_ksu_module != false }}
+        env:
+          INPUT_MOD_DEV: ${{ inputs.module_device }}
+          FALLBACK_DEV: ${{ steps.build.outputs.device }}
+          API_LVL: ${{ steps.build.outputs.api }}
+        run: |
+          set -euo pipefail
+          MOD_DEV="$(printf '%s' "${INPUT_MOD_DEV:-$FALLBACK_DEV}" | tr -cd 'A-Za-z0-9._-')"
+          [[ -z "$MOD_DEV" ]] && MOD_DEV="ROM"
+          MOD_NAME="NishTools-Module-${MOD_DEV}-API${API_LVL}.zip"
+          MOD_ZIP="work_out/${MOD_NAME}"
+
+          python3 scripts/package_module.py \
+            --from-zip "${{ steps.build.outputs.zip_path }}" \
+            --api "$API_LVL" \
+            --device "$MOD_DEV" \
+            --module-out "$MOD_ZIP"
+
+          echo "mod_path=$MOD_ZIP" >> "$GITHUB_OUTPUT"
+          echo "mod_name=$MOD_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Upload patched ZIP as Workflow Artifact
         uses: actions/upload-artifact@v4
@@ -163,19 +200,39 @@ jobs:
           path: ${{ steps.build.outputs.zip_path }}
           retention-days: 30
 
+      - name: Upload KSU module ZIP as Workflow Artifact
+        if: ${{ inputs.build_ksu_module != false }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.module.outputs.mod_name }}
+          path: ${{ steps.module.outputs.mod_path }}
+          retention-days: 30
+
       - name: Publish GitHub Release with patched ZIP & compiled binaries
         if: ${{ inputs.publish_release != false }}
         env:
           GH_TOKEN: ${{ github.token }}
+          MOD_ZIP: ${{ steps.module.outputs.mod_path }}
+          MOD_NAME: ${{ steps.module.outputs.mod_name }}
         run: |
           set -euo pipefail
           TAG="build-${{ steps.build.outputs.device }}-${{ github.run_number }}"
-          NOTES="Automated NishTools rootless build for **${{ steps.build.outputs.device }}** (run #${{ github.run_number }}). Includes patched \`framework.jar\`, \`services.jar\`, and precompiled binaries (\`PifManager.apk\`, \`libpif_propvirt.so\`, \`resetprop\`, init/SELinux configs)."
+          ASSETS=(
+            "${{ steps.build.outputs.zip_path }}"
+            "prebuilt/system/priv-app/PifManager/PifManager.apk"
+            "prebuilt/system/lib64/libpif_propvirt.so"
+            "prebuilt/system/bin/resetprop"
+          )
+          NOTES="Automated NishTools build for **${{ steps.build.outputs.device }}** (API ${{ steps.build.outputs.api }}, run #${{ github.run_number }}). Includes patched \`framework.jar\`, \`services.jar\`, and precompiled binaries (\`PifManager.apk\`, \`libpif_propvirt.so\`, \`resetprop\`, init/SELinux configs)."
+
+          if [[ -n "$MOD_ZIP" && -f "$MOD_ZIP" ]]; then
+            ASSETS+=("$MOD_ZIP")
+            NOTES+=$'\n\n'"- **Flashable Module (KSU / Magisk / APatch / FolkPatch):** \`${MOD_NAME}\`"
+          fi
+
           gh release create "$TAG" \
-            "${{ steps.build.outputs.zip_path }}" \
-            prebuilt/system/priv-app/PifManager/PifManager.apk \
-            prebuilt/system/lib64/libpif_propvirt.so \
-            prebuilt/system/bin/resetprop \
+            "${ASSETS[@]}" \
             --repo "${{ github.repository }}" \
             --title "NishTools (${{ steps.build.outputs.device }} #${{ github.run_number }})" \
             --notes "$NOTES"
+            
