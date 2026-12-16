@@ -1,0 +1,48 @@
+33-37
+a13-a17
+
+pkg update -y && pkg install -y python openjdk-17 zipalign
+
+munch_ht_OS2.0.211.0VLFCNXM no KaoriosToolbox 
+
+cd /storage/emulated/0/Download/NishTools-main && \
+python scripts/package_release.py \
+  --framework-in upload/framework.jar \
+  --services-in upload/services.jar \
+  --api 35 \
+  --zip-out /storage/emulated/0/Download/NishTools-munch_ht_OS2.0.211.0VLFCNXM_release.zip
+  
+package_release.py đã tự động thực thi zipalign -f -p 4 (căn chỉnh 4-byte) cho cả framework.jar và services.jar, sau đó kiểm tra lại bằng zipalign -c -v 4
+
+# Căn chỉnh 4-byte
+zipalign -f -p 4 input.jar output.jar
+
+# Kiểm tra lại (ra "Verification successful" là đạt)
+zipalign -c -v 4 output.jar
+
+#*#*#
+peridot_OS4.0.3.0XNXCNXM stock
+
+cd /storage/emulated/0/Download/NishTools-main && \
+python scripts/package_release.py \
+  --framework-in upload/framework.jar \
+  --services-in upload/services.jar \
+  --api 37 \
+  --zip-out /storage/emulated/0/Download/NishTools-peridot_OS4.0.3.0XNXCNXM_release.zip
+  
+  
+# Cho HyperOS A14 (--api 34) — đổi thành 33 nếu là A13
+cd /storage/emulated/0/Download/NishTools-main && \
+python scripts/package_release.py \
+  --framework-in upload/framework.jar \
+  --services-in upload/services.jar \
+  --api 34 \
+  --zip-out /storage/emulated/0/Download/NishTools-lisa_global-OS2.0.8.0.UKOMIXM-a14.0_release.zip
+  
+miui_LISAGlobal_V14.0.7.0.TKOMIXM_6775e21ee0_13.0
+cd /storage/emulated/0/Download/NishTools-main && \
+python scripts/package_release.py \
+  --framework-in upload/framework.jar \
+  --services-in upload/services.jar \
+  --api 33 \
+  --zip-out /storage/emulated/0/Download/NishTools-miui_LISAGlobal_V14.0.7.0.TKOMIXM_a13.0_release.zip

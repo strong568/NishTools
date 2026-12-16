@@ -400,20 +400,23 @@ def patch_keystore_security_level(smali_path):
         raise RuntimeError("Could not locate KeyStoreSecurityLevel.createOperation")
     op_idx = m_op.start()
     op_end = text.find(".end method", op_idx)
-    op_block = text[op_idx:op_end]
+    op_block = _bump_locals(text[op_idx:op_end], 2)
     op_anchor = "    invoke-static {}, Landroid/os/StrictMode;->noteDiskWrite()V"
-    if op_anchor not in op_block:
-        raise RuntimeError("Unexpected body in KeyStoreSecurityLevel.createOperation")
     op_hook = (
-        op_anchor + "\n\n"
-        "    invoke-static {p1, p2}, Lcom/android/internal/pif/KeyboxImitationHooks;->onCreateOperation"
+        "    move-object/from16 v0, p1\n\n"
+        "    move-object/from16 v1, p2\n\n"
+        "    invoke-static {v0, v1}, Lcom/android/internal/pif/KeyboxImitationHooks;->onCreateOperation"
         "(Landroid/system/keystore2/KeyDescriptor;Ljava/util/Collection;)Landroid/security/KeyStoreOperation;\n\n"
         "    move-result-object v0\n\n"
         "    if-eqz v0, :cond_pif_hw_op\n\n"
         "    return-object v0\n\n"
-        "    :cond_pif_hw_op"
+        "    :cond_pif_hw_op\n"
     )
-    op_block = op_block.replace(op_anchor, op_hook, 1)
+    if op_anchor in op_block:
+        op_block = op_block.replace(op_anchor, op_anchor + "\n\n" + op_hook.rstrip("\n"), 1)
+    else:
+        ins = find_first_instruction_pos(op_block)
+        op_block = op_block[:ins] + op_hook + op_block[ins:]
     text = text[:op_idx] + op_block + text[op_end:]
 
     with open(smali_path, "w", encoding="utf-8") as f:
@@ -749,9 +752,22 @@ def patch_computer_engine_hma(smali_path):
                 + block[pos_after_if:]
             )
 
-    text = _patch_method_regex(
+    def _patch_overload_with(src_text, sig_pat, required_substr, patch_fn, hint_name):
+        for m in re.finditer(sig_pat, src_text):
+            idx = m.start()
+            end = src_text.find(".end method", idx)
+            if end < 0:
+                continue
+            blk = src_text[idx:end]
+            if required_substr in blk:
+                return src_text[:idx] + patch_fn(blk) + src_text[end:]
+        hints = re.findall(rf"\.method [^\n]*{re.escape(hint_name)}[^\n]*", src_text)
+        raise RuntimeError(f"Could not locate {hint_name} containing {required_substr!r}. Found: {hints[:10]}")
+
+    text = _patch_overload_with(
         text,
-        r"\.method [^\n]*shouldFilterApplication\(Lcom/android/server/pm/pkg/PackageStateInternal;ILandroid/content/ComponentName;IIZZ\)Z",
+        r"\.method [^\n]*shouldFilterApplication\(Lcom/android/server/pm/pkg/PackageStateInternal;ILandroid/content/ComponentName;IIZ*\)Z",
+        "isCallerSameApp",
         hook_should_filter,
         "shouldFilterApplication",
     )
@@ -767,9 +783,10 @@ def patch_computer_engine_hma(smali_path):
         hook_perms,
         "getPackagesHoldingPermissions",
     )
-    text = _patch_method_regex(
+    text = _patch_overload_with(
         text,
-        r"\.method [^\n]*getInstallSource\(Ljava/lang/String;II\)Lcom/android/server/pm/InstallSource;",
+        r"\.method [^\n]*getInstallSource\(Ljava/lang/String;I+\)Lcom/android/server/pm/InstallSource;",
+        "->getInstallSource()Lcom/android/server/pm/InstallSource;",
         hook_install_source,
         "getInstallSource",
     )
@@ -799,34 +816,35 @@ def patch_permission_manager_service_hma(smali_path):
         print(f"  [skip] already patched: {smali_path}")
         return
 
-    def hook(block):
-        block = _bump_locals(block, 3)
-        insert_pos = find_first_instruction_pos(block)
-        inject = (
-            "    invoke-static {}, Landroid/os/Binder;->getCallingUid()I\n\n"
-            "    move-result v1\n\n"
-            "    const/4 v2, 0x0\n\n"
-            "    move/from16 v0, p1\n\n"
-            "    invoke-static {v2, v1, v0}, Lcom/android/server/pif/HmaSystemService;->shouldHideUid"
-            "(Ljava/lang/Object;II)Z\n\n"
-            "    move-result v1\n\n"
-            "    if-eqz v1, :cond_pif_pms_uid_ok\n\n"
-            "    const/4 v0, -0x1\n\n"
-            "    return v0\n\n"
-            "    :cond_pif_pms_uid_ok\n"
-        )
-        return block[:insert_pos] + inject + block[insert_pos:]
+    def make_hook(uid_param):
+        def hook(block):
+            block = _bump_locals(block, 3)
+            insert_pos = find_first_instruction_pos(block)
+            inject = (
+                "    invoke-static {}, Landroid/os/Binder;->getCallingUid()I\n\n"
+                "    move-result v1\n\n"
+                "    const/4 v2, 0x0\n\n"
+                f"    move/from16 v0, {uid_param}\n\n"
+                "    invoke-static {v2, v1, v0}, Lcom/android/server/pif/HmaSystemService;->shouldHideUid"
+                "(Ljava/lang/Object;II)Z\n\n"
+                "    move-result v1\n\n"
+                "    if-eqz v1, :cond_pif_pms_uid_ok\n\n"
+                "    const/4 v0, -0x1\n\n"
+                "    return v0\n\n"
+                "    :cond_pif_pms_uid_ok\n"
+            )
+            return block[:insert_pos] + inject + block[insert_pos:]
+        return hook
 
-    text = _patch_method_regex(
-        text,
-        r"\.method [^\n]*checkUidPermission\(ILjava/lang/String;I\)I",
-        hook,
-        "checkUidPermission",
-    )
+    pat_int_first = r"\.method [^\n]*checkUidPermission\(ILjava/lang/String;[^)]*\)I"
+    pat_str_first = r"\.method [^\n]*checkUidPermission\(Ljava/lang/String;I\)I"
+    if re.search(pat_int_first, text):
+        text = _patch_method_regex(text, pat_int_first, make_hook("p1"), "checkUidPermission")
+    else:
+        text = _patch_method_regex(text, pat_str_first, make_hook("p2"), "checkUidPermission")
     with open(smali_path, "w", encoding="utf-8") as f:
         f.write(text)
     print(f"  [patched] {smali_path}")
-
 
 def patch_broadcast_helper_hma(smali_path):
     with open(smali_path, "r", encoding="utf-8") as f:
@@ -848,16 +866,15 @@ def patch_broadcast_helper_hma(smali_path):
         )
         return block[:insert_pos] + inject + block[insert_pos:]
 
-    text = _patch_method_regex(
-        text,
-        r"\.method [^\n]*sendPackageBroadcastAndNotify\(Ljava/lang/String;Ljava/lang/String;Landroid/os/Bundle;",
-        hook,
-        "sendPackageBroadcastAndNotify",
-    )
+    pat_a15 = r"\.method [^\n]*sendPackageBroadcastAndNotify\(Ljava/lang/String;Ljava/lang/String;Landroid/os/Bundle;"
+    pat_a14 = r"\.method [^\n]*sendPackageBroadcast\(Ljava/lang/String;Ljava/lang/String;Landroid/os/Bundle;"
+    if re.search(pat_a15, text):
+        text = _patch_method_regex(text, pat_a15, hook, "sendPackageBroadcastAndNotify")
+    else:
+        text = _patch_method_regex(text, pat_a14, hook, "sendPackageBroadcast")
     with open(smali_path, "w", encoding="utf-8") as f:
         f.write(text)
     print(f"  [patched] {smali_path}")
-
 
 def patch_usage_stats_hma(smali_path):
     with open(smali_path, "r", encoding="utf-8") as f:
@@ -867,10 +884,32 @@ def patch_usage_stats_hma(smali_path):
         print(f"  [skip] already patched: {smali_path}")
         return
 
+    def _hook_events_after_restore(block, pkg_param, name):
+        block = _bump_locals(block, 3)
+        pattern = re.compile(
+            rf"(invoke-static(?:/range)? \{{[^}}]+\}}, Landroid/os/Binder;->restoreCallingIdentity\(J\)V\s+{DIR_SEP})"
+            rf"(return-object (v\d+))"
+        )
+        m = pattern.search(block)
+        if not m:
+            raise RuntimeError(f"Could not locate BinderService.{name} return anchor:\n{block}")
+        ev_reg = m.group(3)
+        inject = (
+            f"move-object/16 v2, {ev_reg}\n\n"
+            f"    invoke-static {{}}, Landroid/os/Binder;->getCallingUid()I\n\n"
+            f"    move-result v0\n\n"
+            f"    move-object/16 v1, {pkg_param}\n\n"
+            f"    invoke-static/range {{v0 .. v2}}, Lcom/android/server/pif/HmaSystemService;->filterUsageEvents"
+            f"(ILjava/lang/String;Landroid/app/usage/UsageEvents;)Landroid/app/usage/UsageEvents;\n\n"
+            f"    move-result-object v0\n\n"
+            f"    return-object v0"
+        )
+        return block[:m.start(2)] + inject + block[m.end(2):]
+
     def hook_query_usage_stats(block):
         pattern = re.compile(
             rf"(invoke-virtual/range \{{v(\d+) \.\. v(\d+)\}}, Lcom/android/server/usage/UsageStatsService;->queryUsageStats"
-            rf"\(IIJJZ\)Ljava/util/List;\s+{DIR_SEP}move-result-object (v\d+)\s+{DIR_SEP}"
+            rf"\(IIJJZ?\)Ljava/util/List;\s+{DIR_SEP}move-result-object (v\d+)\s+{DIR_SEP}"
             rf"if-eqz \4, :cond_[A-Za-z0-9_]+\s+{DIR_SEP})"
             rf"(new-instance (v\d+), Landroid/content/pm/ParceledListSlice;)"
         )
@@ -916,11 +955,11 @@ def patch_usage_stats_hma(smali_path):
     def hook_query_events_pkg(block):
         pattern = re.compile(
             rf"(invoke-virtual/range \{{v(\d+) \.\. v(\d+)\}}, Lcom/android/server/usage/UsageStatsService;->queryEventsForPackage"
-            rf"\(IJJLjava/lang/String;Z\)Landroid/app/usage/UsageEvents;\s+{DIR_SEP}move-result-object (v\d+))"
+            rf"\(IJJLjava/lang/String;Z?\)Landroid/app/usage/UsageEvents;\s+{DIR_SEP}move-result-object (v\d+))"
         )
         m = pattern.search(block)
         if not m:
-            raise RuntimeError(f"Could not locate BinderService.queryEventsForPackage anchor:\n{block}")
+            return _hook_events_after_restore(block, "p5", "queryEventsForPackage")
         base = int(m.group(2))
         r0, r1, r2 = f"v{base + 2}", f"v{base + 3}", f"v{base + 4}"
         ev_reg = m.group(4)
@@ -935,35 +974,41 @@ def patch_usage_stats_hma(smali_path):
         )
         return block[:m.end()] + inject + block[m.end():]
 
-    def hook_query_events_pkg_user(block):
-        block = _bump_locals(block, 3)
-        pattern = re.compile(
-            rf"(invoke-static(?:/range)? \{{[^}}]+\}}, Landroid/os/Binder;->restoreCallingIdentity\(J\)V\s+{DIR_SEP})"
-            rf"(return-object (v\d+))"
+    text = _patch_method_regex(
+        text,
+        r"\.method [^\n]*queryUsageStats\(IJJLjava/lang/String;I?\)Landroid/content/pm/ParceledListSlice;",
+        hook_query_usage_stats,
+        "queryUsageStats",
+    )
+    if re.search(r"\.method [^\n]*queryEventsHelper\(", text):
+        text = _patch_method_regex(
+            text,
+            r"\.method [^\n]*queryEventsHelper\(IJJLjava/lang/String;\[ILandroid/util/ArraySet;\)Landroid/app/usage/UsageEvents;",
+            hook_query_events_helper,
+            "queryEventsHelper",
         )
-        m = pattern.search(block)
-        if not m:
-            raise RuntimeError(f"Could not locate BinderService.queryEventsForPackageForUser return anchor:\n{block}")
-        ev_reg = m.group(3)
-        inject = (
-            f"move-object/16 v2, {ev_reg}\n\n"
-            f"    invoke-static {{}}, Landroid/os/Binder;->getCallingUid()I\n\n"
-            f"    move-result v0\n\n"
-            f"    move-object/16 v1, p7\n\n"
-            f"    invoke-static/range {{v0 .. v2}}, Lcom/android/server/pif/HmaSystemService;->filterUsageEvents"
-            f"(ILjava/lang/String;Landroid/app/usage/UsageEvents;)Landroid/app/usage/UsageEvents;\n\n"
-            f"    move-result-object {ev_reg}\n\n    "
+    else:
+        text = _patch_method_regex(
+            text,
+            r"\.method [^\n]*queryEvents\(JJLjava/lang/String;\)Landroid/app/usage/UsageEvents;",
+            lambda b: _hook_events_after_restore(b, "p5", "queryEvents"),
+            "queryEvents",
         )
-        return block[:m.start(2)] + inject + block[m.start(2):]
-
-    text = _patch_method_regex(text, r"\.method [^\n]*queryUsageStats\(IJJLjava/lang/String;I\)Landroid/content/pm/ParceledListSlice;", hook_query_usage_stats, "queryUsageStats")
-    text = _patch_method_regex(text, r"\.method [^\n]*queryEventsHelper\(IJJLjava/lang/String;\[ILandroid/util/ArraySet;\)Landroid/app/usage/UsageEvents;", hook_query_events_helper, "queryEventsHelper")
-    text = _patch_method_regex(text, r"\.method [^\n]*queryEventsForPackage\(JJLjava/lang/String;\)Landroid/app/usage/UsageEvents;", hook_query_events_pkg, "queryEventsForPackage")
-    text = _patch_method_regex(text, r"\.method [^\n]*queryEventsForPackageForUser\(JJILjava/lang/String;Ljava/lang/String;\)Landroid/app/usage/UsageEvents;", hook_query_events_pkg_user, "queryEventsForPackageForUser")
+    text = _patch_method_regex(
+        text,
+        r"\.method [^\n]*queryEventsForPackage\(JJLjava/lang/String;\)Landroid/app/usage/UsageEvents;",
+        hook_query_events_pkg,
+        "queryEventsForPackage",
+    )
+    text = _patch_method_regex(
+        text,
+        r"\.method [^\n]*queryEventsForPackageForUser\(JJILjava/lang/String;Ljava/lang/String;\)Landroid/app/usage/UsageEvents;",
+        lambda b: _hook_events_after_restore(b, "p7", "queryEventsForPackageForUser"),
+        "queryEventsForPackageForUser",
+    )
     with open(smali_path, "w", encoding="utf-8") as f:
         f.write(text)
     print(f"  [patched] {smali_path}")
-
 
 def patch_broadcast_process_queue_hma(smali_path):
     with open(smali_path, "r", encoding="utf-8") as f:
@@ -984,15 +1029,42 @@ def patch_broadcast_process_queue_hma(smali_path):
         hook,
         "enqueueOrReplaceBroadcast",
     )
-    text = _patch_method_regex(
-        text,
-        r"\.method [^\n]*enqueueOutgoingBroadcast\(Lcom/android/server/am/BroadcastRecord;",
-        hook,
-        "enqueueOutgoingBroadcast",
-    )
+    out_pat = r"\.method [^\n]*enqueueOutgoingBroadcast\(Lcom/android/server/am/BroadcastRecord;"
+    if re.search(out_pat, text):
+        text = _patch_method_regex(text, out_pat, hook, "enqueueOutgoingBroadcast")
+    else:
+        print("  [info] enqueueOutgoingBroadcast not present (API <= 34), skipped")
+
     with open(smali_path, "w", encoding="utf-8") as f:
         f.write(text)
     print(f"  [patched] {smali_path}")
+
+def patch_broadcast_queue_hma(smali_path):
+    with open(smali_path, "r", encoding="utf-8") as f:
+        text = f.read()
+
+    if "Lcom/android/server/pif/HmaSystemService;->sanitizeBroadcast" in text:
+        print(f"  [skip] already patched: {smali_path}")
+        return
+
+    def hook(block):
+        insert_pos = find_first_instruction_pos(block)
+        inject = "    invoke-static/range {p1 .. p1}, Lcom/android/server/pif/HmaSystemService;->sanitizeBroadcast(Ljava/lang/Object;)V\n\n"
+        return block[:insert_pos] + inject + block[insert_pos:]
+
+    patched = 0
+    for meth in ("enqueueParallelBroadcastLocked", "enqueueOrderedBroadcastLocked"):
+        pat = rf"\.method [^\n]*{meth}\(Lcom/android/server/am/BroadcastRecord;\)V"
+        if re.search(pat, text):
+            text = _patch_method_regex(text, pat, hook, meth)
+            patched += 1
+
+    if patched:
+        with open(smali_path, "w", encoding="utf-8") as f:
+            f.write(text)
+        print(f"  [patched] {smali_path} ({patched} A13 hook(s))")
+    else:
+        print(f"  [info] legacy BroadcastQueue methods not present (API >= 34), skipped")
 
 
 def patch_broadcast_controller_hma(smali_path):
@@ -1114,7 +1186,7 @@ def patch_accessibility_manager_hma(smali_path):
             block += "\n"
         return block + "".join(tail)
 
-    def hook_installed(block):
+    def hook_installed_slice(block):
         block = _bump_locals(block, 2)
         m_ret = re.search(
             rf"(invoke-direct(?:/range)? \{{([^}}]+)\}}, Landroid/content/pm/ParceledListSlice;-><init>\(Ljava/util/List;\)V\s+{DIR_SEP})"
@@ -1153,12 +1225,52 @@ def patch_accessibility_manager_hma(smali_path):
         )
         return block[:m.end()] + inject + block[m.end():]
 
-    text = _patch_method_regex(text, r"\.method [^\n]*getEnabledAccessibilityServiceList\(II\)Ljava/util/List;", hook_enabled, "getEnabledAccessibilityServiceList")
-    text = _patch_method_regex(text, r"\.method [^\n]*getInstalledAccessibilityServiceList\(I\)Landroid/content/pm/ParceledListSlice;", hook_installed, "getInstalledAccessibilityServiceList")
+    def hook_installed_list(block):
+        block = _bump_locals(block, 2)
+        matches = list(re.finditer(r"\breturn-object (v\d+|p\d+)\b", block))
+        if not matches:
+            raise RuntimeError(f"Could not locate getInstalledAccessibilityServiceList(I)List return:\n{block}")
+        tail_regs = []
+        for m in reversed(matches):
+            reg = m.group(1)
+            if reg not in tail_regs:
+                tail_regs.append(reg)
+            block = block[:m.start()] + f"goto/16 :cond_pif_a11y_inst_{reg}" + block[m.end():]
+        tail = ["\n"]
+        for idx, reg in enumerate(tail_regs):
+            tail.append(f"    :cond_pif_a11y_inst_{reg}\n")
+            if reg != "v0":
+                tail.append(f"    move-object/from16 v0, {reg}\n\n")
+            if idx < len(tail_regs) - 1:
+                tail.append("    goto :cond_pif_a11y_inst_filter\n\n")
+        tail.extend([
+            "    :cond_pif_a11y_inst_filter\n",
+            "    invoke-static {}, Landroid/os/Binder;->getCallingUid()I\n\n",
+            "    move-result v1\n\n",
+            "    invoke-static {v1, v0}, Lcom/android/server/pif/HmaSystemService;->filterAccessibilityServices"
+            "(ILjava/util/List;)Ljava/util/List;\n\n",
+            "    move-result-object v0\n\n",
+            "    return-object v0\n",
+        ])
+        if not block.endswith("\n"):
+            block += "\n"
+        return block + "".join(tail)
+
+    text = _patch_method_regex(
+        text,
+        r"\.method [^\n]*getEnabledAccessibilityServiceList\(II\)Ljava/util/List;",
+        hook_enabled,
+        "getEnabledAccessibilityServiceList",
+    )
+    pat_slice = r"\.method [^\n]*getInstalledAccessibilityServiceList\(I\)Landroid/content/pm/ParceledListSlice;"
+    pat_list = r"\.method [^\n]*getInstalledAccessibilityServiceList\(I\)Ljava/util/List;"
+    if re.search(pat_slice, text):
+        text = _patch_method_regex(text, pat_slice, hook_installed_slice, "getInstalledAccessibilityServiceList")
+    else:
+        text = _patch_method_regex(text, pat_list, hook_installed_list, "getInstalledAccessibilityServiceList")
     with open(smali_path, "w", encoding="utf-8") as f:
         f.write(text)
     print(f"  [patched] {smali_path}")
-
 
 def patch_activity_starter_hma(smali_path):
     with open(smali_path, "r", encoding="utf-8") as f:
@@ -1294,6 +1406,7 @@ def main():
         {
             "Lcom/android/server/am/ActivityManagerService;": patch_activity_manager_service,
             "Lcom/android/server/am/BroadcastProcessQueue;": patch_broadcast_process_queue_hma,
+            "Lcom/android/server/am/BroadcastQueue;": patch_broadcast_queue_hma,
             "Lcom/android/server/am/BroadcastController;": patch_broadcast_controller_hma,
             "Lcom/android/server/accessibility/AccessibilityManagerService;": patch_accessibility_manager_hma,
             "Lcom/android/server/pm/ComputerEngine;": patch_computer_engine_hma,
@@ -1304,7 +1417,7 @@ def main():
         },
         args.services_extra_dex,
         args.services_out,
-        optional_classes={"Lcom/android/server/am/BroadcastController;"},
+        optional_classes={"Lcom/android/server/am/BroadcastController;", "Lcom/android/server/am/BroadcastProcessQueue;", "Lcom/android/server/am/BroadcastQueue;"},
     )
 
 
