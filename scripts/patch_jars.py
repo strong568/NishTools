@@ -176,19 +176,20 @@ def patch_keystore2(smali_path):
     block = _bump_locals(text[idx:end], 2)
 
     call_m = re.search(
-        r"    invoke-virtual \{p0, (v\d+)\}, Landroid/security/KeyStore2;->handleRemoteExceptionWithRetry"
+        r"    (invoke-(?:virtual|direct)) \{p0, (v\d+)\}, Landroid/security/KeyStore2;->handleRemoteExceptionWithRetry"
         r"\(Landroid/security/KeyStore2\$CheckedRemoteRequest;\)Ljava/lang/Object;\s+"
         r"move-result-object (v\d+)\s+"
-        r"check-cast \2, Landroid/system/keystore2/KeyEntryResponse;\s+"
-        r"return-object \2",
+        r"check-cast \3, Landroid/system/keystore2/KeyEntryResponse;\s+"
+        r"(?:\.line \d+\s+)?"
+        r"return-object \3",
         block,
     )
     if not call_m:
         raise RuntimeError("Unexpected body in KeyStore2.getKeyEntry")
-    req_reg = call_m.group(1)
+    invoke_op, req_reg = call_m.group(1), call_m.group(2)
     replacement = (
         f"    :try_start_pif_get\n"
-        f"    invoke-virtual {{p0, {req_reg}}}, Landroid/security/KeyStore2;->handleRemoteExceptionWithRetry"
+        f"    {invoke_op} {{p0, {req_reg}}}, Landroid/security/KeyStore2;->handleRemoteExceptionWithRetry"
         f"(Landroid/security/KeyStore2$CheckedRemoteRequest;)Ljava/lang/Object;\n\n"
         f"    move-result-object v0\n\n"
         f"    check-cast v0, Landroid/system/keystore2/KeyEntryResponse;\n"
@@ -221,7 +222,7 @@ def patch_keystore2(smali_path):
         d_end = text.find(".end method", d_idx)
         d_block = _bump_locals(text[d_idx:d_end], 2)
         d_call = re.search(
-            r"    invoke-virtual \{p0, (v\d+)\}, Landroid/security/KeyStore2;->handleRemoteExceptionWithRetry"
+            r"    (invoke-(?:virtual|direct)) \{p0, (v\d+)\}, Landroid/security/KeyStore2;->handleRemoteExceptionWithRetry"
             r"\(Landroid/security/KeyStore2\$CheckedRemoteRequest;\)Ljava/lang/Object;\s+"
             r"(?:\.line \d+\s+)?"
             r"return-void",
@@ -229,13 +230,13 @@ def patch_keystore2(smali_path):
         )
         if not d_call:
             raise RuntimeError(f"Unexpected body in KeyStore2.{label_sfx}")
-        req_reg = d_call.group(1)
+        invoke_op, req_reg = d_call.group(1), d_call.group(2)
         d_rep = (
             f"    invoke-static {{p1}}, Lcom/android/internal/pif/KeyboxImitationHooks;->onDeleteKey"
             f"(Landroid/system/keystore2/KeyDescriptor;)Z\n\n"
             f"    move-result v1\n\n"
             f"    :try_start_pif_{label_sfx}\n"
-            f"    invoke-virtual {{p0, {req_reg}}}, Landroid/security/KeyStore2;->handleRemoteExceptionWithRetry"
+            f"    {invoke_op} {{p0, {req_reg}}}, Landroid/security/KeyStore2;->handleRemoteExceptionWithRetry"
             f"(Landroid/security/KeyStore2$CheckedRemoteRequest;)Ljava/lang/Object;\n"
             f"    :try_end_pif_{label_sfx}\n"
             f"    .catch Landroid/security/KeyStoreException; {{:try_start_pif_{label_sfx} .. :try_end_pif_{label_sfx}}} :catch_pif_{label_sfx}\n\n"
