@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
 """
-Universal surgical patcher for Android SDK 33-37 (AOSP / OPlus / HyperOS A15-A17)
-framework.jar and services.jar.
+Universal surgical patcher for Android SDK 33-37 (AOSP / OPlus / HyperOS A13-A17)
+framework.jar and services.jar with:
+  1. Instrumentation.newApplication -> PropImitationHooks.setProps(Context)
+  2. ApplicationPackageManager.hasSystemFeature -> PropImitationHooks.overrideSystemFeature(name)
+  3. KeyStore2 / KeyStoreSecurityLevel / AndroidKeyStoreSpi -> KeyboxImitationHooks
+  4. ActivityManagerService.onTransact -> PifSystemService.handleTransact
+  5. ComputerEngine, PermissionManagerService, BroadcastHelper, BroadcastProcessQueue,
+     BroadcastQueue, BroadcastController, UsageStatsService$BinderService,
+     AccessibilityManagerService, ActivityStarter -> HmaSystemService
+Plus appends extra framework and services DEX payloads uncompressed (ZIP_STORED).
 """
 
 import argparse
@@ -36,6 +44,7 @@ def run_tool(cp, main_class, args):
 
 
 def dex_class_descriptors(dex_bytes):
+    """Return the set of class descriptors defined inside a single DEX file."""
     if len(dex_bytes) < 112 or dex_bytes[:4] != b"dex\n":
         return set()
     string_ids_size, string_ids_off = struct.unpack_from("<II", dex_bytes, 56)
@@ -72,6 +81,7 @@ def dex_class_descriptors(dex_bytes):
 
 
 def find_dex_map(jar_path, required_classes, optional_classes=None):
+    """Locate which classesN.dex inside a JAR defines each required DEX descriptor."""
     optional_classes = set(optional_classes or ())
     mapping = {}
     with zipfile.ZipFile(jar_path, "r") as z:
@@ -217,6 +227,7 @@ def patch_keystore2(smali_path):
         print(f"  [skip] already patched: {smali_path}")
         return
 
+    # 1. getKeyEntry: wrap handleRemoteExceptionWithRetry in try/catch for broken-TEE cache fallback
     m = re.search(
         r"\.method public (?:blacklist )?getKeyEntry\(Landroid/system/keystore2/KeyDescriptor;\)Landroid/system/keystore2/KeyEntryResponse;",
         text,
@@ -261,6 +272,7 @@ def patch_keystore2(smali_path):
     block = block[:call_m.start()] + replacement + block[call_m.end():]
     text = text[:idx] + block + text[end:]
 
+    # 2. deleteKey & delete: evict broken-TEE cache and swallow KEY_NOT_FOUND for synthetic entries
     for meth_pat, label_sfx in [
         (r"\.method public (?:blacklist )?deleteKey\(Landroid/system/keystore2/KeyDescriptor;\)V", "delkey"),
         (r"\.method (?:blacklist )?delete\(Landroid/system/keystore2/KeyDescriptor;\)V", "del"),
@@ -288,7 +300,7 @@ def patch_keystore2(smali_path):
             f"    {d_inv_op} {{p0, {req_reg}}}, Landroid/security/KeyStore2;->handleRemoteExceptionWithRetry"
             f"(Landroid/security/KeyStore2$CheckedRemoteRequest;)Ljava/lang/Object;\n"
             f"    :try_end_pif_{label_sfx}\n"
-            f"    .catch Landroid/security/KeyStoreException; {{:try_start_pif_{label_sfx} .. :try_end_pif_{label_sfx}}} :catch_pif_{label_sfx}\n\n"
+            f"    .catch Landroid/security/KeyStoreException; {{:try_start_pif_{label_sfx} .. :try_start_pif_{label_sfx}}} :catch_pif_{label_sfx}\n\n"
             f"    return-void\n\n"
             f"    :catch_pif_{label_sfx}\n"
             f"    move-exception v0\n\n"
@@ -303,6 +315,7 @@ def patch_keystore2(smali_path):
         d_block = d_block[:d_call.start()] + d_rep + d_block[d_call.end():]
         text = text[:d_idx] + d_block + text[d_end:]
 
+    # 3. lambda$getSecurityLevel: record requested security level (TEE=1 / StrongBox=2) per binder
     gm = re.search(
         r"\.method static synthetic (?:blacklist )?lambda\$getSecurityLevel\$\d+\(ILandroid/system/keystore2/IKeystoreService;\)Landroid/security/KeyStoreSecurityLevel;",
         text,
@@ -325,6 +338,10 @@ def patch_keystore2(smali_path):
             g_block = g_block[:g_call.end()] + g_hook + g_block[g_call.end():]
             text = text[:g_idx] + g_block + text[g_end:]
             print("  [patched] KeyStore2.lambda$getSecurityLevel (onGetSecurityLevel)")
+        else:
+            print("  [warn] KeyStore2.lambda$getSecurityLevel body did not match")
+    else:
+        print("  [warn] KeyStore2.lambda$getSecurityLevel not found")
 
     with open(smali_path, "w", encoding="utf-8") as f:
         f.write(text)
@@ -339,6 +356,7 @@ def patch_keystore_security_level(smali_path):
         print(f"  [skip] already patched: {smali_path}")
         return
 
+    # 1. generateKey: pre-check + try/catch hardware + broken-TEE fallback (preserves invoke-direct/invoke-virtual)
     m_sig = re.search(
         r"\.method public (?:blacklist )?generateKey\(Landroid/system/keystore2/KeyDescriptor;Landroid/system/keystore2/KeyDescriptor;Ljava/util/Collection;I\[B\)Landroid/system/keystore2/KeyMetadata;",
         text,
@@ -350,17 +368,16 @@ def patch_keystore_security_level(smali_path):
     block = _bump_locals(text[idx:end], 7)
 
     m = re.search(
-        rf"    invoke-direct \{{p0, (v\d+)\}}, Landroid/security/KeyStoreSecurityLevel;->(retryBusyException|handleExceptions)"
+        rf"    (invoke-(?:virtual|direct)) \{{p0, (v\d+)\}}, Landroid/security/KeyStoreSecurityLevel;->(retryBusyException|handleExceptions)"
         rf"\(Landroid/security/CheckedRemoteRequest;\)Ljava/lang/Object;\s+{DIR_SEP}"
         rf"move-result-object (v\d+|p\d+)\s+{DIR_SEP}"
-        rf"check-cast \3, Landroid/system/keystore2/KeyMetadata;\s+{DIR_SEP}"
-        rf"return-object \3",
+        rf"check-cast \4, Landroid/system/keystore2/KeyMetadata;\s+{DIR_SEP}"
+        rf"return-object \4",
         block,
     )
     if not m:
         raise RuntimeError(f"Unexpected body in KeyStoreSecurityLevel.generateKey:\n{block}")
-    lambda_reg = m.group(1)
-    helper_name = m.group(2)
+    inv_op, lambda_reg, helper_name = m.group(1), m.group(2), m.group(3)
     replacement = (
         f"    iget-object v1, p0, Landroid/security/KeyStoreSecurityLevel;->mSecurityLevel:Landroid/system/keystore2/IKeystoreSecurityLevel;\n\n"
         f"    invoke-static {{v1, p1, p3}}, Lcom/android/internal/pif/KeyboxImitationHooks;->beforeGenerateKey"
@@ -371,7 +388,7 @@ def patch_keystore_security_level(smali_path):
         f"    return-object v3\n\n"
         f"    :cond_pif_hw_gen\n"
         f"    :try_start_pif_gen\n"
-        f"    invoke-direct {{p0, {lambda_reg}}}, Landroid/security/KeyStoreSecurityLevel;->{helper_name}"
+        f"    {inv_op} {{p0, {lambda_reg}}}, Landroid/security/KeyStoreSecurityLevel;->{helper_name}"
         f"(Landroid/security/CheckedRemoteRequest;)Ljava/lang/Object;\n\n"
         f"    move-result-object v3\n\n"
         f"    check-cast v3, Landroid/system/keystore2/KeyMetadata;\n"
@@ -392,6 +409,7 @@ def patch_keystore_security_level(smali_path):
     block = block[:m.start()] + replacement + block[m.end():]
     text = text[:idx] + block + text[end:]
 
+    # 2. createOperation: serve local software signing operation for broken-TEE cached keys
     m_op = re.search(
         r"\.method public (?:blacklist )?createOperation\(Landroid/system/keystore2/KeyDescriptor;Ljava/util/Collection;\)Landroid/security/KeyStoreOperation;",
         text,
@@ -846,6 +864,7 @@ def patch_permission_manager_service_hma(smali_path):
         f.write(text)
     print(f"  [patched] {smali_path}")
 
+
 def patch_broadcast_helper_hma(smali_path):
     with open(smali_path, "r", encoding="utf-8") as f:
         text = f.read()
@@ -875,6 +894,7 @@ def patch_broadcast_helper_hma(smali_path):
     with open(smali_path, "w", encoding="utf-8") as f:
         f.write(text)
     print(f"  [patched] {smali_path}")
+
 
 def patch_usage_stats_hma(smali_path):
     with open(smali_path, "r", encoding="utf-8") as f:
@@ -1010,6 +1030,7 @@ def patch_usage_stats_hma(smali_path):
         f.write(text)
     print(f"  [patched] {smali_path}")
 
+
 def patch_broadcast_process_queue_hma(smali_path):
     with open(smali_path, "r", encoding="utf-8") as f:
         text = f.read()
@@ -1038,6 +1059,7 @@ def patch_broadcast_process_queue_hma(smali_path):
     with open(smali_path, "w", encoding="utf-8") as f:
         f.write(text)
     print(f"  [patched] {smali_path}")
+
 
 def patch_broadcast_queue_hma(smali_path):
     with open(smali_path, "r", encoding="utf-8") as f:
@@ -1272,6 +1294,7 @@ def patch_accessibility_manager_hma(smali_path):
         f.write(text)
     print(f"  [patched] {smali_path}")
 
+
 def patch_activity_starter_hma(smali_path):
     with open(smali_path, "r", encoding="utf-8") as f:
         text = f.read()
@@ -1417,7 +1440,11 @@ def main():
         },
         args.services_extra_dex,
         args.services_out,
-        optional_classes={"Lcom/android/server/am/BroadcastController;", "Lcom/android/server/am/BroadcastProcessQueue;", "Lcom/android/server/am/BroadcastQueue;"},
+        optional_classes={
+            "Lcom/android/server/am/BroadcastController;",
+            "Lcom/android/server/am/BroadcastProcessQueue;",
+            "Lcom/android/server/am/BroadcastQueue;",
+        },
     )
 
 
